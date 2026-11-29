@@ -12,6 +12,14 @@ on:
         required: true
         type: boolean
         default: false
+      review_mode:
+        description: Independent review, or explicitly accepted single-owner review
+        required: true
+        type: choice
+        options:
+          - independent
+          - solo-owner
+        default: independent
 
 # Default-deny write capabilities; individual release jobs grant only what they use.
 permissions:
@@ -762,10 +770,59 @@ jobs:
           category: grype-npm
 
   # ============================================
+  # IMMUTABLE RELEASE READINESS
+  # ============================================
+  release-ready:
+    needs: [azure-skills-governance, container-image-pins, source-boundaries, repository-policy, backend-tests, backend-latency-budget, rollout-contracts, alembic-migration-smoke, iac-validate, terraform-config-validate, terraform-policy-as-code, cli-full-spine-smoke, frontend-build, openapi-client-drift]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha256: ${{ steps.decision.outputs.sha256 }}
+      run_attempt: ${{ steps.decision.outputs.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record same-commit release readiness decision
+        id: decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$NEEDS_JSON" > "$RUNNER_TEMP/release-needs.json"
+          for workflow in security.yml playwright.yml backend-performance.yml sla-spine.yml; do
+            gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch=main -f event=push -f "head_sha=$GITHUB_SHA" -f per_page=100 \
+              > "$RUNNER_TEMP/$workflow.json"
+          done
+          python3 scripts/release_readiness.py create \
+            --needs "$RUNNER_TEMP/release-needs.json" \
+            --workflow-evidence-dir "$RUNNER_TEMP" \
+            --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/release-ready.json"
+          {
+            echo "sha256=$(sha256sum "$RUNNER_TEMP/release-ready.json" | awk '{print $1}')"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload immutable release readiness decision
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-ready-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-ready.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # ============================================
   # IMMUTABLE BACKEND RELEASE BUILD
   # ============================================
   build-backend-release:
-    needs: [backend-tests, rollout-contracts, frontend-build, openapi-client-drift, iac-validate, alembic-migration-smoke, terraform-config-validate, terraform-policy-as-code]
+    needs: [release-ready]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy
@@ -1213,11 +1270,36 @@ jobs:
   # ============================================
   # BACKEND DEPLOY (Blue-Green)
   # ============================================
+  solo-plan-approval:
+    name: Owner approval for production planning
+    needs: [release-ready, attest-backend-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy && inputs.review_mode == 'solo-owner'
+    environment: production-solo-plan
+    outputs:
+      run_attempt: ${{ steps.approval.outputs.run_attempt }}
+    steps:
+      - name: Record owner planning approval attempt
+        id: approval
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            echo "::error::Solo-owner releases require a new workflow run rather than a retry"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   migration-bootstrap-plan:
-    needs: [backend-tests, rollout-contracts, frontend-build, openapi-client-drift, iac-validate, alembic-migration-smoke, terraform-config-validate, terraform-policy-as-code, attest-backend-release]
+    needs: [backend-tests, rollout-contracts, frontend-build, openapi-client-drift, iac-validate, alembic-migration-smoke, terraform-config-validate, terraform-policy-as-code, attest-backend-release, release-ready, solo-plan-approval]
     runs-on: ${{ fromJSON(vars.PRODUCTION_RUNNER_LABELS) }}
     timeout-minutes: 30
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy
+    if: |
+      !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.confirm_production_deploy && needs.release-ready.result == 'success' &&
+      needs.attest-backend-release.result == 'success' &&
+      ((inputs.review_mode == 'independent' && needs.solo-plan-approval.result == 'skipped') ||
+       (inputs.review_mode == 'solo-owner' && needs.solo-plan-approval.result == 'success'))
     environment: production
     permissions:
       actions: read
@@ -1257,22 +1339,50 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Download release readiness decision
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-ready-${{ github.run_id }}-${{ needs.release-ready.outputs.run_attempt }}
+          path: ${{ runner.temp }}/release-ready
+
+      - name: Verify release readiness decision
+        env:
+          EXPECTED_DECISION_SHA256: ${{ needs.release-ready.outputs.sha256 }}
+          DECISION_RUN_ATTEMPT: ${{ needs.release-ready.outputs.run_attempt }}
+        run: |
+          python3 scripts/release_readiness.py verify \
+            --manifest "$RUNNER_TEMP/release-ready/release-ready.json" \
+            --expected-digest "$EXPECTED_DECISION_SHA256" \
+            --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$DECISION_RUN_ATTEMPT"
+
       - name: Verify required production review protection
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_MODE: ${{ inputs.review_mode }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          APPROVAL_JOB_RESULT: ${{ needs.solo-plan-approval.result }}
+          APPROVAL_JOB_ATTEMPT: ${{ needs.solo-plan-approval.outputs.run_attempt }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/environments/production" \
             > "$RUNNER_TEMP/production-environment.json"
-          if ! jq -e '
-            .can_admins_bypass == false
-            and .deployment_branch_policy.protected_branches == true
-            and ([.protection_rules[]? | select(.type == "required_reviewers")] as $rules
-              | ($rules | length > 0)
-              and all($rules[]; .prevent_self_review == true and (.reviewers | length > 0)))
-          ' "$RUNNER_TEMP/production-environment.json" >/dev/null; then
-            echo "::error::Production environment must require a non-self reviewer, restrict deployments to protected branches, and disallow administrator bypass"
-            exit 1
+          if [ "$REVIEW_MODE" = "solo-owner" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/environments/production-solo-plan" \
+              > "$RUNNER_TEMP/solo-approval-environment.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+              > "$RUNNER_TEMP/solo-approval-reviews.json"
+            python3 scripts/verify_production_review.py "$RUNNER_TEMP/production-environment.json" \
+              --mode "$REVIEW_MODE" --owner "$GITHUB_REPOSITORY_OWNER" \
+              --actor "$GITHUB_ACTOR" --triggering-actor "$TRIGGERING_ACTOR" \
+              --stage plan --approval-environment "$RUNNER_TEMP/solo-approval-environment.json" \
+              --reviews "$RUNNER_TEMP/solo-approval-reviews.json" \
+              --approval-job-result "$APPROVAL_JOB_RESULT" \
+              --approval-job-attempt "$APPROVAL_JOB_ATTEMPT" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          else
+            python3 scripts/verify_production_review.py "$RUNNER_TEMP/production-environment.json" \
+              --mode "$REVIEW_MODE" --owner "$GITHUB_REPOSITORY_OWNER" \
+              --actor "$GITHUB_ACTOR" --triggering-actor "$TRIGGERING_ACTOR"
           fi
 
       - name: Azure Login (OIDC)
@@ -1503,7 +1613,8 @@ jobs:
           terraform -chdir=infra/migration-bootstrap show -json migration-bootstrap.tfplan \
             > infra/migration-bootstrap/migration-bootstrap-plan.json
           python scripts/verify_migration_bootstrap.py plan \
-            --input infra/migration-bootstrap/migration-bootstrap-plan.json
+            --input infra/migration-bootstrap/migration-bootstrap-plan.json \
+            --require-no-infrastructure-changes
           terraform -chdir=infra state pull > infra/primary-state-before-bootstrap.json
           terraform -chdir=infra/migration-bootstrap state pull \
             > infra/migration-bootstrap/state-before-apply.json
@@ -1534,7 +1645,7 @@ jobs:
             echo "Run attempt: \`$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT\`"
             echo "Saved plan SHA-256: \`$PLAN_SHA256\`"
             echo
-            echo "Planning made no Terraform state or Azure resource changes. The next job applies this exact encrypted plan only after the \`production\` environment gate."
+            echo "Planning made no Terraform state or Azure resource changes. Deployment applies this exact encrypted plan only after its separate production approval."
             echo
             echo '```text'
             cat "$RUNNER_TEMP/migration-bootstrap-plan.txt"
@@ -1567,11 +1678,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  solo-deploy-approval:
+    name: Owner approval for reviewed production deployment
+    needs: [migration-bootstrap-plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy && inputs.review_mode == 'solo-owner'
+    environment: production-solo-deploy
+    outputs:
+      run_attempt: ${{ steps.approval.outputs.run_attempt }}
+    steps:
+      - name: Record owner deployment approval attempt
+        id: approval
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            echo "::error::Solo-owner releases require a new workflow run rather than a retry"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   deploy-backend:
-    needs: [backend-tests, rollout-contracts, frontend-build, openapi-client-drift, iac-validate, alembic-migration-smoke, terraform-config-validate, terraform-policy-as-code, attest-backend-release, migration-bootstrap-plan]
+    needs: [backend-tests, rollout-contracts, frontend-build, openapi-client-drift, iac-validate, alembic-migration-smoke, terraform-config-validate, terraform-policy-as-code, attest-backend-release, release-ready, migration-bootstrap-plan, solo-deploy-approval]
     runs-on: ${{ fromJSON(vars.PRODUCTION_RUNNER_LABELS) }}
     timeout-minutes: 45
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_production_deploy
+    if: |
+      !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.confirm_production_deploy && needs.release-ready.result == 'success' &&
+      needs.attest-backend-release.result == 'success' && needs.migration-bootstrap-plan.result == 'success' &&
+      ((inputs.review_mode == 'independent' && needs.solo-deploy-approval.result == 'skipped') ||
+       (inputs.review_mode == 'solo-owner' && needs.solo-deploy-approval.result == 'success'))
     environment: production
     permissions:
       actions: read
@@ -1632,6 +1768,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Download release readiness decision
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-ready-${{ github.run_id }}-${{ needs.release-ready.outputs.run_attempt }}
+          path: ${{ runner.temp }}/release-ready
+
+      - name: Verify release readiness decision
+        env:
+          EXPECTED_DECISION_SHA256: ${{ needs.release-ready.outputs.sha256 }}
+          DECISION_RUN_ATTEMPT: ${{ needs.release-ready.outputs.run_attempt }}
+        run: |
+          python3 scripts/release_readiness.py verify \
+            --manifest "$RUNNER_TEMP/release-ready/release-ready.json" \
+            --expected-digest "$EXPECTED_DECISION_SHA256" \
+            --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$DECISION_RUN_ATTEMPT"
+
       - name: Validate rollout coordination inputs
         run: |
           set -euo pipefail
@@ -1641,19 +1794,30 @@ jobs:
       - name: Verify required production review protection
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_MODE: ${{ inputs.review_mode }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          APPROVAL_JOB_RESULT: ${{ needs.solo-deploy-approval.result }}
+          APPROVAL_JOB_ATTEMPT: ${{ needs.solo-deploy-approval.outputs.run_attempt }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/environments/production" \
             > "$RUNNER_TEMP/production-environment.json"
-          if ! jq -e '
-            .can_admins_bypass == false
-            and .deployment_branch_policy.protected_branches == true
-            and ([.protection_rules[]? | select(.type == "required_reviewers")] as $rules
-              | ($rules | length > 0)
-              and all($rules[]; .prevent_self_review == true and (.reviewers | length > 0)))
-          ' "$RUNNER_TEMP/production-environment.json" >/dev/null; then
-            echo "::error::Production environment must require a non-self reviewer, restrict deployments to protected branches, and disallow administrator bypass"
-            exit 1
+          if [ "$REVIEW_MODE" = "solo-owner" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/environments/production-solo-deploy" \
+              > "$RUNNER_TEMP/solo-approval-environment.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+              > "$RUNNER_TEMP/solo-approval-reviews.json"
+            python3 scripts/verify_production_review.py "$RUNNER_TEMP/production-environment.json" \
+              --mode "$REVIEW_MODE" --owner "$GITHUB_REPOSITORY_OWNER" \
+              --actor "$GITHUB_ACTOR" --triggering-actor "$TRIGGERING_ACTOR" \
+              --stage deploy --approval-environment "$RUNNER_TEMP/solo-approval-environment.json" \
+              --reviews "$RUNNER_TEMP/solo-approval-reviews.json" \
+              --approval-job-result "$APPROVAL_JOB_RESULT" \
+              --approval-job-attempt "$APPROVAL_JOB_ATTEMPT" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          else
+            python3 scripts/verify_production_review.py "$RUNNER_TEMP/production-environment.json" \
+              --mode "$REVIEW_MODE" --owner "$GITHUB_REPOSITORY_OWNER" \
+              --actor "$GITHUB_ACTOR" --triggering-actor "$TRIGGERING_ACTOR"
           fi
 
       - name: Azure Login (OIDC)

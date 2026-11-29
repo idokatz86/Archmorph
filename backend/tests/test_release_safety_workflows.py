@@ -1,6 +1,11 @@
+import hashlib
+import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -15,6 +20,8 @@ HELM_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "helm-release.yml"
 TERRAFORM_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "terraform-prod.yml"
 MIGRATION_ALERT_SPECS = REPO_ROOT / "infra" / "monitoring" / "migration-alert-specs.json"
 ROLLOUT_HELPER = REPO_ROOT / "scripts" / "containerapp_rollout.py"
+REVIEW_GUARD = REPO_ROOT / "scripts" / "verify_production_review.py"
+RELEASE_READINESS = REPO_ROOT / "scripts" / "release_readiness.py"
 RELEASE_CHECKLIST = REPO_ROOT / "docs" / "RELEASE_CHECKLIST.md"
 ROLLBACK_RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "rollback.md"
 
@@ -63,11 +70,19 @@ def test_ci_production_deploy_requires_explicit_manual_confirmation():
     assert confirmation["type"] == "boolean"
     assert confirmation["required"] is True
     assert confirmation["default"] is False
+    review_mode = dispatch["inputs"]["review_mode"]
+    assert review_mode["type"] == "choice"
+    assert review_mode["required"] is True
+    assert review_mode["default"] == "independent"
+    assert review_mode["options"] == ["independent", "solo-owner"]
     for job_name in (
+        "release-ready",
         "build-backend-release",
         "scan-backend-release",
         "attest-backend-release",
+        "solo-plan-approval",
         "migration-bootstrap-plan",
+        "solo-deploy-approval",
         "deploy-backend",
         "deploy-frontend",
         "post-deploy-smoke",
@@ -140,6 +155,66 @@ def test_ci_includes_pgvector_empty_schema_structural_migration_cycle():
     assert "printf -v DATABASE_URL '%s://%s:%s@127.0.0.1:5432/%s'" in contracts
 
 
+def test_production_release_is_bound_to_readiness_decision_before_azure_login():
+    jobs = _load(CI_WORKFLOW)["jobs"]
+    readiness = jobs["release-ready"]
+    assert set(readiness["needs"]) >= {
+        "backend-tests", "backend-latency-budget", "frontend-build",
+        "openapi-client-drift", "alembic-migration-smoke", "rollout-contracts",
+        "iac-validate", "terraform-config-validate", "terraform-policy-as-code",
+        "source-boundaries", "repository-policy", "cli-full-spine-smoke",
+    }
+    record = _step_by_name(readiness["steps"], "Record same-commit release readiness decision")
+    assert "scripts/release_readiness.py create" in record["run"]
+    assert "head_sha=$GITHUB_SHA" in record["run"]
+    assert "security.yml playwright.yml backend-performance.yml sla-spine.yml" in record["run"]
+    assert "release-ready" in jobs["build-backend-release"]["needs"]
+
+    for job_name in ("migration-bootstrap-plan", "deploy-backend"):
+        job = jobs[job_name]
+        assert "release-ready" in job["needs"]
+        steps = job["steps"]
+        download = _step_by_name(steps, "Download release readiness decision")
+        verify = _step_by_name(steps, "Verify release readiness decision")
+        assert "needs.release-ready.outputs.run_attempt" in download["with"]["name"]
+        assert verify["env"]["EXPECTED_DECISION_SHA256"] == "${{ needs.release-ready.outputs.sha256 }}"
+        assert "scripts/release_readiness.py verify" in verify["run"]
+        assert steps.index(download) < steps.index(verify) < steps.index(
+            _step_by_name(steps, "Azure Login (OIDC)")
+        )
+
+
+def test_solo_owner_uses_distinct_approval_jobs_without_production_credentials():
+    jobs = _load(CI_WORKFLOW)["jobs"]
+    plan_approval = jobs["solo-plan-approval"]
+    deploy_approval = jobs["solo-deploy-approval"]
+    assert plan_approval["environment"] == "production-solo-plan"
+    assert deploy_approval["environment"] == "production-solo-deploy"
+    assert "attest-backend-release" in plan_approval["needs"]
+    assert "migration-bootstrap-plan" in deploy_approval["needs"]
+    for job in (plan_approval, deploy_approval):
+        assert job["runs-on"] == "ubuntu-latest"
+        assert "inputs.review_mode == 'solo-owner'" in job["if"]
+        assert "secrets." not in json.dumps(job)
+        assert "id-token" not in job.get("permissions", {})
+        assert '$GITHUB_RUN_ATTEMPT" != "1"' in job["steps"][0]["run"]
+
+    for stage, job_name in (("plan", "migration-bootstrap-plan"), ("deploy", "deploy-backend")):
+        job = jobs[job_name]
+        approval_job = f"solo-{stage}-approval"
+        assert approval_job in job["needs"]
+        assert f"needs.{approval_job}.result == 'success'" in job["if"]
+        assert f"needs.{approval_job}.result == 'skipped'" in job["if"]
+        protection = _step_by_name(job["steps"], "Verify required production review protection")
+        assert f"environments/production-solo-{stage}" in protection["run"]
+        assert 'actions/runs/$GITHUB_RUN_ID/approvals' in protection["run"]
+        assert f"--stage {stage}" in protection["run"]
+        assert protection["env"]["APPROVAL_JOB_RESULT"] == f"${{{{ needs.{approval_job}.result }}}}"
+        assert protection["env"]["APPROVAL_JOB_ATTEMPT"] == (
+            f"${{{{ needs.{approval_job}.outputs.run_attempt }}}}"
+        )
+
+
 def test_release_docs_call_downgrade_cycle_structural_and_require_fix_forward():
     checklist = RELEASE_CHECKLIST.read_text(encoding="utf-8")
     runbook = ROLLBACK_RUNBOOK.read_text(encoding="utf-8")
@@ -152,9 +227,301 @@ def test_release_docs_call_downgrade_cycle_structural_and_require_fix_forward():
     assert "migration-bootstrap-plan" in checklist
     assert "independent named reviewer" in checklist
     assert "disable" in checklist and "administrator bypass" in checklist
+    assert "review_mode=solo-owner" in checklist
+    assert "Do not approve on the owner's behalf" in checklist
     assert "never `terraform import`" in checklist
     assert "exact Terraform version" in checklist
     assert "Both workflow jobs verify" in checklist
+
+
+@pytest.fixture
+def release_readiness_inputs(tmp_path):
+    source_sha = "a" * 40
+    internal_jobs = (
+        "azure-skills-governance", "container-image-pins", "source-boundaries",
+        "repository-policy", "backend-tests", "backend-latency-budget",
+        "rollout-contracts", "alembic-migration-smoke", "iac-validate",
+        "terraform-config-validate", "terraform-policy-as-code",
+        "cli-full-spine-smoke", "frontend-build", "openapi-client-drift",
+    )
+    needs = {job: {"result": "success"} for job in internal_jobs}
+    needs_file = tmp_path / "needs.json"
+    needs_file.write_text(json.dumps(needs), encoding="utf-8")
+    for index, workflow in enumerate(
+        ("security.yml", "playwright.yml", "backend-performance.yml", "sla-spine.yml"),
+        start=1,
+    ):
+        run = {
+            "id": index,
+            "run_attempt": 1,
+            "path": f".github/workflows/{workflow}",
+            "head_branch": "main",
+            "head_sha": source_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-11-26T18:48:16Z",
+            "repository": {"full_name": "owner/repo"},
+        }
+        (tmp_path / f"{workflow}.json").write_text(
+            json.dumps({"workflow_runs": [run]}), encoding="utf-8",
+        )
+    return {
+        "dir": tmp_path,
+        "needs": needs_file,
+        "source_sha": source_sha,
+        "manifest": tmp_path / "release-ready.json",
+    }
+
+
+def _create_release_readiness(inputs):
+    return subprocess.run(
+        [
+            sys.executable, str(RELEASE_READINESS), "create",
+            "--needs", str(inputs["needs"]),
+            "--workflow-evidence-dir", str(inputs["dir"]),
+            "--repository", "owner/repo",
+            "--source-sha", inputs["source_sha"],
+            "--run-id", "123", "--run-attempt", "1",
+            "--output", str(inputs["manifest"]),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["failed-internal", "skipped-internal", "missing-internal", "wrong-sha",
+     "wrong-branch", "wrong-repository", "wrong-event", "failed-latest",
+     "missing-external"],
+)
+def test_release_readiness_rejects_missing_or_untrusted_evidence(
+    release_readiness_inputs, failure,
+):
+    inputs = release_readiness_inputs
+    if failure.endswith("-internal"):
+        needs = json.loads(inputs["needs"].read_text(encoding="utf-8"))
+        if failure == "missing-internal":
+            del needs["backend-tests"]
+        else:
+            needs["backend-tests"]["result"] = (
+                "failure" if failure == "failed-internal" else "skipped"
+            )
+        inputs["needs"].write_text(json.dumps(needs), encoding="utf-8")
+    else:
+        path = inputs["dir"] / "security.yml.json"
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        run = evidence["workflow_runs"][0]
+        if failure == "wrong-sha":
+            run["head_sha"] = "b" * 40
+        elif failure == "wrong-branch":
+            run["head_branch"] = "feature"
+        elif failure == "wrong-repository":
+            run["repository"]["full_name"] = "other/repo"
+        elif failure == "wrong-event":
+            run["event"] = "pull_request"
+        elif failure == "failed-latest":
+            evidence["workflow_runs"].append({
+                **run, "id": 99, "created_at": "2026-11-27T18:48:16Z",
+                "conclusion": "failure",
+            })
+        else:
+            evidence["workflow_runs"] = []
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+
+    result = _create_release_readiness(inputs)
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+    assert not inputs["manifest"].exists()
+
+
+def test_release_readiness_manifest_binds_verified_evidence_to_run_and_sha(
+    release_readiness_inputs,
+):
+    inputs = release_readiness_inputs
+    result = _create_release_readiness(inputs)
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(inputs["manifest"].read_text(encoding="utf-8"))
+    assert manifest["source_sha"] == inputs["source_sha"]
+    assert manifest["workflow_run_id"] == 123
+    assert manifest["external_workflows"]["security.yml"]["run_id"] == 1
+    digest = hashlib.sha256(inputs["manifest"].read_bytes()).hexdigest()
+
+    def verify(expected_sha, expected_attempt, expected_digest):
+        return subprocess.run(
+            [
+                sys.executable, str(RELEASE_READINESS), "verify",
+                "--manifest", str(inputs["manifest"]),
+                "--expected-digest", expected_digest,
+                "--repository", "owner/repo", "--source-sha", expected_sha,
+                "--run-id", "123", "--run-attempt", expected_attempt,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+
+    assert verify(inputs["source_sha"], "1", digest).returncode == 0
+    assert verify("b" * 40, "1", digest).returncode != 0
+    assert verify(inputs["source_sha"], "2", digest).returncode != 0
+    inputs["manifest"].write_text('{"tampered": true}', encoding="utf-8")
+    assert verify(inputs["source_sha"], "1", digest).returncode != 0
+
+
+def _review_environment(
+    *,
+    name="production",
+    environment_id=10,
+    prevent_self_review=False,
+    reviewers=None,
+    can_admins_bypass=False,
+    protected_branches=True,
+):
+    if reviewers is None:
+        reviewers = [{"type": "User", "reviewer": {"login": "owner"}}]
+    return {
+        "name": name,
+        "id": environment_id,
+        "can_admins_bypass": can_admins_bypass,
+        "deployment_branch_policy": {"protected_branches": protected_branches},
+        "protection_rules": [{
+            "type": "required_reviewers",
+            "prevent_self_review": prevent_self_review,
+            "reviewers": reviewers,
+        }],
+    }
+
+
+@pytest.mark.parametrize(
+    ("environment", "mode", "allowed"),
+    [
+        pytest.param(
+            _review_environment(prevent_self_review=True),
+            "independent", True, id="independent",
+        ),
+        pytest.param(
+            _review_environment(), "independent", False,
+            id="independent-rejects-self-review",
+        ),
+        pytest.param(
+            _review_environment(reviewers=[]), "independent", False, id="reviewer-missing",
+        ),
+        pytest.param(
+            _review_environment(can_admins_bypass=True), "independent", False,
+            id="administrator-bypass",
+        ),
+        pytest.param(
+            _review_environment(protected_branches=False), "independent", False,
+            id="unprotected-branches",
+        ),
+        pytest.param(
+            _review_environment(), "unsupported", False, id="unknown-mode",
+        ),
+    ],
+)
+def test_independent_production_review_guard_fails_closed(tmp_path, environment, mode, allowed):
+    environment_file = tmp_path / "production-environment.json"
+    environment_file.write_text(json.dumps(environment), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable, str(REVIEW_GUARD), str(environment_file),
+            "--mode", mode, "--owner", "owner", "--actor", "someone",
+            "--triggering-actor", "someone",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is allowed
+    if not allowed:
+        assert "::error::" in result.stderr
+
+
+@pytest.mark.parametrize("stage", ["plan", "deploy"])
+@pytest.mark.parametrize(
+    "failure",
+    [None, "production-bypass", "production-unprotected", "shared-self-review",
+     "approval-bypass", "approval-unprotected", "wrong-reviewer", "team-reviewer",
+     "multiple-reviewers", "self-review-disabled", "missing-reviewer",
+     "wrong-actor", "wrong-triggering-actor", "missing-approval", "rejected-approval",
+     "wrong-approver", "wrong-environment", "duplicate-approval", "failed-job",
+     "retried-run", "old-job-attempt"],
+)
+def test_solo_production_review_requires_isolated_recorded_owner_approval(
+    tmp_path, stage, failure,
+):
+    production = _review_environment()
+    production["protection_rules"] = []
+    approval_name = f"production-solo-{stage}"
+    approval = _review_environment(name=approval_name, environment_id=42)
+    review = {
+        "state": "approved",
+        "user": {"login": "OWNER"},
+        "environments": [{"id": 42, "name": approval_name}],
+    }
+    reviews = [review]
+    actor = triggering_actor = "owner"
+    run_attempt = job_attempt = 1
+    job_result = "success"
+    if failure == "production-bypass":
+        production["can_admins_bypass"] = True
+    elif failure == "production-unprotected":
+        production["deployment_branch_policy"]["protected_branches"] = False
+    elif failure == "shared-self-review":
+        production["protection_rules"] = _review_environment()["protection_rules"]
+    elif failure == "approval-bypass":
+        approval["can_admins_bypass"] = True
+    elif failure == "approval-unprotected":
+        approval["deployment_branch_policy"]["protected_branches"] = False
+    elif failure == "wrong-reviewer":
+        approval["protection_rules"][0]["reviewers"][0]["reviewer"]["login"] = "other"
+    elif failure == "team-reviewer":
+        approval["protection_rules"][0]["reviewers"][0]["type"] = "Team"
+    elif failure == "multiple-reviewers":
+        approval["protection_rules"][0]["reviewers"].append(
+            {"type": "User", "reviewer": {"login": "other"}}
+        )
+    elif failure == "self-review-disabled":
+        approval["protection_rules"][0]["prevent_self_review"] = True
+    elif failure == "missing-reviewer":
+        approval["protection_rules"][0]["reviewers"] = []
+    elif failure == "wrong-actor":
+        actor = "other"
+    elif failure == "wrong-triggering-actor":
+        triggering_actor = "other"
+    elif failure == "missing-approval":
+        reviews = []
+    elif failure == "rejected-approval":
+        review["state"] = "rejected"
+    elif failure == "wrong-approver":
+        review["user"]["login"] = "other"
+    elif failure == "wrong-environment":
+        review["environments"][0]["id"] = 99
+    elif failure == "duplicate-approval":
+        reviews.append(review)
+    elif failure == "failed-job":
+        job_result = "failure"
+    elif failure == "retried-run":
+        run_attempt = job_attempt = 2
+    elif failure == "old-job-attempt":
+        job_attempt = 2
+
+    paths = {}
+    for name, value in (("production", production), ("approval", approval), ("reviews", reviews)):
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(value), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable, str(REVIEW_GUARD), str(paths["production"]),
+            "--mode", "solo-owner", "--owner", "owner", "--actor", actor,
+            "--triggering-actor", triggering_actor, "--stage", stage,
+            "--approval-environment", str(paths["approval"]),
+            "--reviews", str(paths["reviews"]), "--approval-job-result", job_result,
+            "--approval-job-attempt", str(job_attempt), "--run-attempt", str(run_attempt),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert (result.returncode == 0) is (failure is None), result.stderr
+    if failure is not None:
+        assert "::error::" in result.stderr
 
 
 def test_backend_deploy_runs_isolated_bootstrap_and_exact_head_migration_before_green():
@@ -166,20 +533,25 @@ def test_backend_deploy_runs_isolated_bootstrap_and_exact_head_migration_before_
     assert "terraform-config-validate" in deploy["needs"]
     assert "terraform-policy-as-code" in deploy["needs"]
     assert "migration-bootstrap-plan" in deploy["needs"]
-    assert plan_job["if"] == deploy["if"]
+    assert "needs.solo-plan-approval.result == 'success'" in plan_job["if"]
+    assert "needs.solo-deploy-approval.result == 'success'" in deploy["if"]
     assert plan_job["runs-on"] == deploy["runs-on"]
     assert plan_job["environment"] == "production"
     assert deploy["environment"] == "production"
     for job in (plan_job, deploy):
         steps = job["steps"]
-        protection = _step_by_name(
+        protection_step = _step_by_name(
             steps, "Verify required production review protection",
-        )["run"]
+        )
+        protection = protection_step["run"]
         assert "gh api" in protection
-        assert ".can_admins_bypass == false" in protection
-        assert 'select(.type == "required_reviewers")' in protection
-        assert ".prevent_self_review == true" in protection
-        assert ".reviewers | length > 0" in protection
+        assert "scripts/verify_production_review.py" in protection
+        assert '--mode "$REVIEW_MODE"' in protection
+        assert '--owner "$GITHUB_REPOSITORY_OWNER"' in protection
+        assert '--actor "$GITHUB_ACTOR"' in protection
+        assert '--triggering-actor "$TRIGGERING_ACTOR"' in protection
+        assert protection_step["env"]["REVIEW_MODE"] == "${{ inputs.review_mode }}"
+        assert protection_step["env"]["TRIGGERING_ACTOR"] == "${{ github.triggering_actor }}"
         assert steps.index(_step_by_name(
             steps, "Verify required production review protection",
         )) < steps.index(_step_by_name(steps, "Azure Login (OIDC)"))
@@ -243,6 +615,7 @@ def test_backend_deploy_runs_isolated_bootstrap_and_exact_head_migration_before_
     ) < plan.index("terraform -chdir=infra/migration-bootstrap plan")
     assert "terraform -chdir=infra/migration-bootstrap show -json" in plan
     assert "verify_migration_bootstrap.py plan" in plan
+    assert "--require-no-infrastructure-changes" in plan
     assert "-out=migration-bootstrap.tfplan" in plan
     assert "-target" not in plan
     assert "write-imports" in plan
@@ -1162,7 +1535,7 @@ def test_migration_and_bootstrap_failures_stop_before_live_revision_or_traffic_c
         assert names.index(name) < names.index("Shift traffic to green (100%)")
     assert "migration-bootstrap-plan" in workflow["jobs"]["deploy-backend"]["needs"]
     plan_job = workflow["jobs"]["migration-bootstrap-plan"]
-    assert plan_job["if"] == workflow["jobs"]["deploy-backend"]["if"]
+    assert "needs.migration-bootstrap-plan.result == 'success'" in workflow["jobs"]["deploy-backend"]["if"]
     assert not any(
         "terraform -chdir=infra/migration-bootstrap apply" in step.get("run", "")
         for step in plan_job["steps"]
