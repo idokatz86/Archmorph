@@ -83,8 +83,15 @@ The `CI/CD` workflow must pass before release:
 - Production deployment is manual: dispatch `CI/CD` from protected `main` and
   set `confirm_production_deploy` to `true` only for the reviewed source SHA.
   Pushes to `main` run CI only; they do not publish release images or start
-  production mutation jobs. The confirmed dispatch runs the hosted
-  build/scan/attestation and production release stages.
+  production mutation jobs. `review_mode` defaults to `independent`; the
+  confirmed dispatch runs the hosted build/scan/attestation and production
+  release stages.
+- Before a release build, `release-ready` aggregates the required CI jobs and
+  the latest successful security, Playwright, backend performance, and
+  full-spine SLO runs for the exact `main` commit. It writes an immutable
+  decision artifact bound to the repository, source SHA, and workflow run
+  attempt. Both production jobs verify its digest and identity before Azure
+  login; missing, stale, failed, or mismatched evidence blocks the release.
 - `migration-bootstrap-plan` runs on the dedicated private runner before the
   deployment job. It validates the isolated backend tuple, uses Terraform import
   blocks (never `terraform import`) for adoption, validates the non-destructive
@@ -93,17 +100,30 @@ The `CI/CD` workflow must pass before release:
   uploads only the encrypted saved plan. Provider auto-registration is disabled
   in this Terraform root so planning cannot silently register Azure namespaces.
   Review the complete plan summary and exact source SHA before approval.
-  Its `production` environment approval authorizes read-only planning only.
-  `deploy-backend` depends on that job and requires a separate approval after
-  the plan is visible before applying the exact saved plan. Configure the
-  environment with at least one independent named reviewer, prevent self-review,
-  and disable administrator bypass; a branch policy alone is not an approval
-  gate. Both workflow jobs verify that a required-reviewer rule exists and
-  administrator bypass is disabled before Azure OIDC login. If those
-  protection rules are absent, do not dispatch a production release.
-  A retry of only failed jobs reuses the successful plan job's recorded attempt
-  for artifact lookup and metadata verification; if that artifact has expired,
-  generate and review a new plan rather than substituting the retry's attempt.
+  In independent mode, configure the `production` environment with at least
+  one independent named reviewer, prevent self-review, and disable
+  administrator bypass. Its first approval authorizes read-only planning; a
+  separate approval after the plan is visible authorizes the exact saved plan.
+  Both workflow jobs verify the selected review policy before Azure OIDC login.
+  A branch policy alone is not an approval gate.
+  An independent-mode retry of only failed jobs reuses the successful plan job's
+  recorded attempt; if that artifact has expired, generate and review a new plan.
+- For a one-person, personally owned repository only, the owner may explicitly
+  accept the loss of independent human review and select `review_mode=solo-owner`
+  for a specific dispatch. Create two approval-only environments,
+  `production-solo-plan` and `production-solo-deploy`, with no secrets. Each
+  must require exactly the repository owner as its sole named user reviewer,
+  allow self-review, restrict deployments to protected branches, and disable
+  administrator bypass. Do not change the shared `production` environment's
+  reviewer policy for this exception; it must still restrict protected branches
+  and disable administrator bypass. Other workflows retain whatever protection
+  that shared environment already has; these separate approvals do not protect
+  them. The dispatcher must be the owner, who personally approves planning and,
+  after reviewing the exact source SHA and saved-plan summary, separately
+  approves deployment. Do not approve on the owner's behalf. The workflow
+  verifies GitHub's recorded approval for each distinct environment. Solo-owner
+  retries are blocked; dispatch a new run and repeat both approvals. This
+  exception is not independent review and does not waive other production gates.
 - Release-monitoring resources must already be provisioned by an explicitly
   approved [isolated monitoring plan](../infra/release-monitoring/README.md).
   The six output IDs come from that root, not the primary state; absence or drift

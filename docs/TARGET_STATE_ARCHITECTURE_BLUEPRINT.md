@@ -390,10 +390,16 @@ from application-health failure.
 
 No structural refactor slice may merge until the applicable P0 gate is present.
 No production promotion may resume until all P0 release gates are verified.
+For a personally owned one-person repository, an explicit `solo-owner`
+release exception may replace only the independent-review requirement after the
+owner accepts the loss of independent human review. The owner must manually
+approve both the planning and post-plan deployment stages using separate
+approval-only environments; the shared production environment is not weakened.
+The exception does not satisfy or waive the remaining P0 gates.
 
 | Gate | Blocking condition | Required evidence |
 | --- | --- | --- |
-| Deployment pause | Any workflow can deploy from a push to `main`, or production has no independent reviewer | Protected environment configuration, required approval, and build-only push workflow |
+| Deployment pause | Any workflow can deploy from a push to `main`, or production has no independent reviewer without the explicit solo-owner exception | Protected environment configuration, required approval, and build-only push workflow |
 | Release aggregation | Production deployment depends on selected jobs rather than one immutable `release-ready` decision | Aggregate job proves backend, frontend, contracts, migrations, architecture, IaC, E2E, security, and touched-path performance |
 | Tenant isolation | Agent or execution access can omit authenticated tenant scope | Negative cross-tenant contract tests and repository predicates |
 | Durable execution | Accepted work is process-local or cancellation can be overwritten | Lease/recovery and conditional-transition tests |

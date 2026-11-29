@@ -128,7 +128,7 @@ function stubDownloadApis(blobUrl = 'blob:download') {
 
 describe('DiagramTranslator — Session UX Tests', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     mockIsAuthenticated = false // signed-out by default for these tests
     mockHasBackendSession = false
     mockEnsureBackendSession.mockResolvedValue(true)
@@ -573,7 +573,7 @@ describe('DiagramTranslator — Export Bug Verification', () => {
 
 describe('DiagramTranslator — Data Persistence Gaps', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   it('documents that IaC code is NOT saved to sessionStorage', () => {
@@ -628,7 +628,7 @@ describe('DiagramTranslator — Signed-out auth recovery', () => {
   const authPendingUploadKey = 'archmorph_pending_upload_reauth'
 
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     mockIsAuthenticated = false // signed-out by default
     mockHasBackendSession = false
     mockLoadSession.mockReturnValue(null)
@@ -719,8 +719,8 @@ describe('DiagramTranslator — Signed-out auth recovery', () => {
 
     await act(async () => { fireEvent.click(screen.getByText('Analyze This Diagram')) })
 
-    // After 401, the file should still be shown (not cleared)
-    await waitFor(() => expect(screen.getByText('my-diagram.pdf')).toBeInTheDocument())
+    await screen.findByRole('heading', { name: 'Analysis session needs refresh' })
+    expect(screen.getByText('my-diagram.pdf')).toBeInTheDocument()
   })
 
   it('mints a backend session before upload when SWA sign-in succeeded but backend session is missing', async () => {
@@ -745,7 +745,9 @@ describe('DiagramTranslator — Signed-out auth recovery', () => {
     await act(async () => { fireEvent.click(screen.getByText('Analyze This Diagram')) })
 
     await waitFor(() => expect(mockEnsureBackendSession).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(mockApi.post).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(mockSaveSession).toHaveBeenCalledWith(
+      'diagram-1', expect.anything(), expect.any(Array), expect.anything(), expect.anything(),
+    ))
     expect(mockApi.post).toHaveBeenCalledWith('/projects/diagrams', expect.any(FormData), expect.any(AbortSignal))
   })
 
@@ -780,6 +782,9 @@ describe('DiagramTranslator — Signed-out auth recovery', () => {
       const questionCalls = mockApi.post.mock.calls.filter(([path]) => path === '/diagrams/diagram-1/questions')
       expect(questionCalls).toHaveLength(2)
     })
+    await waitFor(() => expect(mockSaveSession).toHaveBeenCalledWith(
+      'diagram-1', expect.anything(), expect.any(Array), expect.anything(), expect.anything(),
+    ))
     expect(screen.queryByRole('heading', { name: 'Authentication required' })).not.toBeInTheDocument()
   })
 
