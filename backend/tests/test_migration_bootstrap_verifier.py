@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -333,6 +335,72 @@ def test_plan_rejects_both_key_vault_authorization_modes():
                 ]
             }
         )
+
+
+@pytest.mark.parametrize("actions", [["create"], ["update"], ["read"], []])
+def test_no_infrastructure_change_plan_rejects_non_noop_managed_actions(actions):
+    plan = {
+        "resource_changes": [
+            _change(
+                "azurerm_container_app_job.database_migration",
+                "azurerm_container_app_job",
+                actions,
+            )
+        ]
+    }
+
+    with pytest.raises(ValueError, match="infrastructure changes"):
+        verifier.validate_plan(plan, require_no_infrastructure_changes=True)
+
+
+def test_no_infrastructure_change_plan_allows_data_reads_and_managed_noops():
+    plan = {
+        "resource_changes": [
+            _change(
+                "data.azurerm_key_vault.runtime",
+                "azurerm_key_vault",
+                ["read"],
+                mode="data",
+            ),
+            _change(
+                "azurerm_container_app_job.database_migration",
+                "azurerm_container_app_job",
+                ["no-op"],
+            ),
+        ]
+    }
+
+    counts = verifier.validate_plan(plan, require_no_infrastructure_changes=True)
+    assert counts["read"] == 1
+    assert counts["no-op"] == 1
+
+
+def test_no_infrastructure_change_plan_rejects_missing_changes():
+    with pytest.raises(ValueError, match="missing resource_changes"):
+        verifier.validate_plan({}, require_no_infrastructure_changes=True)
+
+
+def test_plan_cli_enforces_no_infrastructure_change_flag(tmp_path):
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({
+        "resource_changes": [
+            _change(
+                "azurerm_container_app_job.database_migration",
+                "azurerm_container_app_job",
+                ["update"],
+            )
+        ]
+    }))
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "plan", "--input", str(plan_path),
+         "--require-no-infrastructure-changes"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "infrastructure changes" in result.stderr
 
 
 def test_plan_metadata_detects_plan_lock_lineage_serial_or_state_hash_change(tmp_path):

@@ -615,6 +615,7 @@ def test_backend_deploy_runs_isolated_bootstrap_and_exact_head_migration_before_
     ) < plan.index("terraform -chdir=infra/migration-bootstrap plan")
     assert "terraform -chdir=infra/migration-bootstrap show -json" in plan
     assert "verify_migration_bootstrap.py plan" in plan
+    assert "--require-no-infrastructure-changes" in plan
     assert "-out=migration-bootstrap.tfplan" in plan
     assert "-target" not in plan
     assert "write-imports" in plan

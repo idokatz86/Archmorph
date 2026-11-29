@@ -1613,7 +1613,8 @@ jobs:
           terraform -chdir=infra/migration-bootstrap show -json migration-bootstrap.tfplan \
             > infra/migration-bootstrap/migration-bootstrap-plan.json
           python scripts/verify_migration_bootstrap.py plan \
-            --input infra/migration-bootstrap/migration-bootstrap-plan.json
+            --input infra/migration-bootstrap/migration-bootstrap-plan.json \
+            --require-no-infrastructure-changes
           terraform -chdir=infra state pull > infra/primary-state-before-bootstrap.json
           terraform -chdir=infra/migration-bootstrap state pull \
             > infra/migration-bootstrap/state-before-apply.json

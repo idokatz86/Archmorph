@@ -192,9 +192,13 @@ def _actions(change: dict[str, Any]) -> list[str]:
     return list(change.get("change", {}).get("actions", []))
 
 
-def validate_plan(plan: dict[str, Any]) -> dict[str, int]:
+def validate_plan(
+    plan: dict[str, Any], *, require_no_infrastructure_changes: bool = False,
+) -> dict[str, int]:
     """Allow only the reviewed bootstrap graph and non-destructive actions."""
     if not isinstance(plan.get("resource_changes", []), list):
+        raise ValueError("Terraform plan is missing resource_changes")
+    if require_no_infrastructure_changes and "resource_changes" not in plan:
         raise ValueError("Terraform plan is missing resource_changes")
     counts = {"create": 0, "update": 0, "read": 0, "no-op": 0}
     kv_modes: set[str] = set()
@@ -218,6 +222,8 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, int]:
                 raise ValueError(f"bootstrap plan contains unknown managed resource at {address}")
             if any(action not in {"create", "update", "read", "no-op"} for action in actions):
                 raise ValueError(f"bootstrap plan contains unsupported action at {address}: {actions}")
+            if require_no_infrastructure_changes and actions != ["no-op"]:
+                raise ValueError(f"bootstrap plan contains infrastructure changes at {address}: {actions}")
             if address.startswith("azurerm_role_assignment.database_secret_reader"):
                 kv_modes.add("rbac")
             if address.startswith("azurerm_key_vault_access_policy.database_secret_reader"):
@@ -379,6 +385,7 @@ def _parser() -> argparse.ArgumentParser:
     imports.add_argument("--output", required=True, type=Path)
     plan = subparsers.add_parser("plan")
     plan.add_argument("--input", required=True, type=Path)
+    plan.add_argument("--require-no-infrastructure-changes", action="store_true")
     for command in ("write-metadata", "verify-metadata"):
         metadata = subparsers.add_parser(command)
         metadata.add_argument("--plan", required=True, type=Path)
@@ -425,7 +432,9 @@ def main() -> int:
         print(f"Generated {count} reviewed Terraform import blocks.")
     elif args.command == "plan":
         plan = json.loads(args.input.read_text(encoding="utf-8"))
-        print(json.dumps(validate_plan(plan), sort_keys=True))
+        print(json.dumps(validate_plan(
+            plan, require_no_infrastructure_changes=args.require_no_infrastructure_changes,
+        ), sort_keys=True))
     elif args.command == "write-metadata":
         write_metadata(
             plan=args.plan,

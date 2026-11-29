@@ -94,11 +94,14 @@ The `CI/CD` workflow must pass before release:
   login; missing, stale, failed, or mismatched evidence blocks the release.
 - `migration-bootstrap-plan` runs on the dedicated private runner before the
   deployment job. It validates the isolated backend tuple, uses Terraform import
-  blocks (never `terraform import`) for adoption, validates the non-destructive
-  allowlisted plan, binds it to both state identities, the provider lockfile,
-  exact Terraform version, source SHA, and producing workflow run attempt, and
-  uploads only the encrypted saved plan. Provider auto-registration is disabled
-  in this Terraform root so planning cannot silently register Azure namespaces.
+  blocks (never `terraform import`) for adoption, and rejects any create, update,
+  replacement, or deletion of infrastructure. State adoption must still be
+  reviewed in the saved plan. Any infrastructure change requires a separately
+  reviewed plan and workflow change. The job binds the plan to both state
+  identities, the provider lockfile, exact Terraform version, source SHA, and
+  producing workflow run attempt, and uploads only the encrypted saved plan.
+  Provider auto-registration is disabled in this Terraform root so planning
+  cannot silently register Azure namespaces.
   Review the complete plan summary and exact source SHA before approval.
   In independent mode, configure the `production` environment with at least
   one independent named reviewer, prevent self-review, and disable
@@ -139,7 +142,7 @@ The `CI/CD` workflow must pass before release:
   authorization. Privacy is rechecked after the application builds. Do not bypass
   either gate or restore the retired public package names.
 - `backend-tests`: Ruff, pytest, coverage threshold, OpenAPI export, committed OpenAPI contract snapshot check, backend SBOM, Grype.
-- `alembic-migration-smoke`: PostgreSQL plus pgvector structural migration checks covering heads, offline upgrade SQL generation, and an **empty-schema-only** `014 -> 013 -> 014` compatibility cycle. This is not evidence that production data can be downgraded; populated revision `014` is protected by refusal tests and uses fix-forward/bridge recovery.
+- `alembic-migration-smoke`: PostgreSQL plus pgvector structural checks, an empty-schema `014 -> 013 -> 014` cycle, and a seeded N-1 migration test with integrity and lock-budget checks. The N-1 test does not execute both application binaries, and the empty-schema cycle does not prove that production data can be downgraded; populated revision `014` uses fix-forward/bridge recovery.
 - `frontend-build`: ESLint, Vitest, Vite build, frontend SBOM, Grype.
 - `upload-sarif`: SARIF upload attempted for available scans.
 - `deploy-backend`: Terraform validation/policy dependencies; renewable private Azure Blob rollout ownership; rollback-priority checks at schema-safe boundaries; exact traffic capture; GitHub build attestation plus OCI-label/embedded-contract verification; schema `013`/`014` bridge and signed immutable manifest; authorization-mode-aware Key Vault grant; same-identity secret/`SELECT 1`/schema preflight; exact-head migration; zero-traffic final smoke; exact restoration trap; production health verify.
