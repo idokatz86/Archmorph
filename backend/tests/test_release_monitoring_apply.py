@@ -145,7 +145,7 @@ def test_review_archive_size_limit_is_enforced_before_extraction(tmp_path):
     with tarfile.open(archive, "w:gz") as writer:
         member = tarfile.TarInfo("plan.json")
         member.size = 101 * 1024 * 1024
-        writer.addfile(member)
+        writer.addfile(member, io.BytesIO(member.size * b"\0"))
     with pytest.raises(ValueError, match="size bound"):
         operations.unpack_plan(archive, tmp_path / "reviewed")
 
