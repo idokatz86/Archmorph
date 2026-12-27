@@ -31,7 +31,7 @@ class TestDatabaseModule:
             Path(__file__).resolve().parents[1] / "requirements.txt"
         ).read_text().splitlines()
         declared = [line.split("#", 1)[0].strip() for line in requirements]
-        assert "sqlalchemy[asyncio]>=2.1.10,<2.2" in declared
+        assert "sqlalchemy[asyncio]>=2.0,<2.1" in declared
 
     def test_postgres_default_driver_matches_declared_runtime_dependency(self):
         from sqlalchemy.engine import make_url
