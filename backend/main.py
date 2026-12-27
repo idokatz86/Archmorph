@@ -549,7 +549,7 @@ class ArchmorphMiddleware(BaseHTTPMiddleware):
 
     @classmethod
     def _validate_trusted_origin(cls, request: Request, correlation_id: str) -> _JSONResponse | None:
-        if request.url.path in cls._ORIGIN_LOCK_SKIP or not _origin_lock_enabled():
+        if request.scope.get("path") in cls._ORIGIN_LOCK_SKIP or not _origin_lock_enabled():
             return None
 
         expected_fdid = _trusted_front_door_fdid()
